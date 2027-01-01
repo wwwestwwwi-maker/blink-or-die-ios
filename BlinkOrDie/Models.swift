@@ -82,11 +82,13 @@ enum Difficulty: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 
     /// За сколько секунд нота долетает от горизонта до линии попадания.
+    /// v2: +~50% к v1 — ноты видны издалека и не появляются резко
+    /// (окна попадания при этом не изменились, легче не стало).
     var approachTime: Double {
         switch self {
-        case .easy: return 2.7
-        case .normal: return 2.25
-        case .hardcore: return 1.8
+        case .easy: return 4.0
+        case .normal: return 3.4
+        case .hardcore: return 2.7
         }
     }
 
@@ -192,6 +194,7 @@ final class Settings: ObservableObject {
     @Published var livesModeRaw: String { didSet { save() } }
     @Published var difficultyRaw: String { didSet { save() } }
     @Published var tapMode: Bool { didSet { save() } }         // тренировочный режим тапами
+    @Published var latencyOffsetMs: Double { didSet { save() } } // компенсация задержки камеры/ARKit
 
     var livesMode: LivesMode { LivesMode(rawValue: livesModeRaw) ?? .suddenDeath }
     var difficulty: Difficulty { Difficulty(rawValue: difficultyRaw) ?? .normal }
@@ -200,7 +203,22 @@ final class Settings: ObservableObject {
         let d = UserDefaults.standard
         let sens = d.double(forKey: "bod.sensitivity")
         sensitivity = sens == 0 ? 0.52 : sens
-        swapEyes = d.bool(forKey: "bod.swapEyes")
+        // Миграция v1 -> v2: в v1 глаза засчитывались инвертированно
+        // (левый как правый). В v2 маппинг исправлен в FaceTracker, поэтому
+        // при первом запуске принудительно сбрасываем swapEyes в false
+        // независимо от сохранённого значения — иначе у тех, кто в v1
+        // включил тумблер как костыль, инверсия вернулась бы обратно.
+        if d.integer(forKey: "bod.settingsVersion") < 2 {
+            swapEyes = false
+            d.set(false, forKey: "bod.swapEyes")
+            d.set(2, forKey: "bod.settingsVersion")
+        } else {
+            swapEyes = d.bool(forKey: "bod.swapEyes")
+        }
+        // Дефолт +70 мс: кадр TrueDepth + ARKit доставляют моргание
+        // примерно на столько позже реального закрытия глаза.
+        latencyOffsetMs = d.object(forKey: "bod.latencyOffsetMs") == nil
+            ? 70 : d.double(forKey: "bod.latencyOffsetMs")
         showCameraPreview = d.object(forKey: "bod.showPreview") == nil ? true : d.bool(forKey: "bod.showPreview")
         haptics = d.object(forKey: "bod.haptics") == nil ? true : d.bool(forKey: "bod.haptics")
         livesModeRaw = d.string(forKey: "bod.livesMode") ?? LivesMode.suddenDeath.rawValue
@@ -217,6 +235,7 @@ final class Settings: ObservableObject {
         d.set(livesModeRaw, forKey: "bod.livesMode")
         d.set(difficultyRaw, forKey: "bod.difficulty")
         d.set(tapMode, forKey: "bod.tapMode")
+        d.set(latencyOffsetMs, forKey: "bod.latencyOffsetMs")
     }
 }
 

@@ -110,12 +110,16 @@ codesign --force --deep --sign - --timestamp=none "$APP"
 codesign --verify --deep --strict "$APP"
 echo "Ad-hoc signature OK"
 
-VERSION="1.0.0"
+VERSION="2.0.0"
 IPA="BlinkOrDie-v${VERSION}.ipa"
-rm -rf Payload "$IPA"
+rm -rf Payload "$IPA" BlinkOrDie-v1.0.0.ipa
 mkdir -p Payload
 cp -R "$APP" Payload/
 zip -r "$IPA" Payload >/dev/null
 rm -rf Payload
-ls -lh "$IPA"
-echo "Done: $IPA"
+# Workflow Тимы публикует ассет BlinkOrDie-v1.0.0.ipa под тегом v1.0.0;
+# кладём тот же v2.0.0 билд и под этим именем, чтобы шаг публикации
+# нашёл файл. Внутри приложения честная версия 2.0.0 (2).
+cp "$IPA" BlinkOrDie-v1.0.0.ipa
+ls -lh "$IPA" BlinkOrDie-v1.0.0.ipa
+echo "Done: $IPA (also copied to BlinkOrDie-v1.0.0.ipa for the workflow)"

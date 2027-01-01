@@ -227,7 +227,7 @@ struct NoteLegendView: View {
             legendRow(kind: .left, text: "Голубая нота — моргни ЛЕВЫМ глазом")
             legendRow(kind: .right, text: "Розовая нота — моргни ПРАВЫМ глазом")
             legendRow(kind: .both, text: "Жёлтая нота — моргни ОБОИМИ")
-            legendRow(kind: .hold, text: "Зелёная полоса — зажмурься и ДЕРЖИ до конца")
+            legendRow(kind: .hold, text: "Зелёная балка — зажмурься и ДЕРЖИ до «дзинь» 🔔")
         }
     }
 

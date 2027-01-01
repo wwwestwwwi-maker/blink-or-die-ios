@@ -612,9 +612,25 @@ struct SettingsView: View {
                                 Toggle("Поменять глаза местами", isOn: $settings.swapEyes)
                                     .tint(Theme.accent)
                                     .foregroundColor(.white)
-                                Text("Включи, если на калибровке левый и правый глаза перепутаны.")
+                                Text("В v2 глаза исправлены: левый засчитывается как левый. Тумблер нужен, только если на калибровке всё равно наоборот.")
                                     .font(.caption)
                                     .foregroundColor(.white.opacity(0.55))
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text("Компенсация задержки")
+                                            .foregroundColor(.white)
+                                        Spacer()
+                                        Text("\(Int(settings.latencyOffsetMs)) мс")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundColor(Theme.accent)
+                                    }
+                                    Slider(value: $settings.latencyOffsetMs,
+                                           in: -200...200, step: 10)
+                                        .tint(Theme.accent)
+                                    Text("Моргнул в такт, а засчиталось поздно (MISS) — увеличь. Засчитывает раньше бита — уменьши.")
+                                        .font(.caption)
+                                        .foregroundColor(.white.opacity(0.55))
+                                }
                                 Button {
                                     showCalibration = true
                                 } label: {
@@ -666,7 +682,7 @@ struct SettingsView: View {
                             }
                         }
 
-                        Text("BLINK OR DIE 1.0.0 · Моргания считываются ARKit Face Tracking прямо на устройстве.")
+                        Text("BLINK OR DIE 2.0.0 · Моргания считываются ARKit Face Tracking прямо на устройстве.")
                             .font(.caption2)
                             .foregroundColor(.white.opacity(0.4))
                             .multilineTextAlignment(.center)
@@ -809,7 +825,7 @@ struct CalibrationView: View {
                                     Toggle("Поменять глаза местами", isOn: $settings.swapEyes)
                                         .tint(Theme.accent)
                                         .foregroundColor(.white)
-                                    Text("Если моргаешь левым, а закрывается правый индикатор — включи этот тумблер.")
+                                    Text("Левый глаз должен закрывать левый индикатор. Если наоборот — переключи этот тумблер.")
                                         .font(.caption)
                                         .foregroundColor(.white.opacity(0.55))
                                 }
@@ -861,11 +877,11 @@ struct CalibrationView: View {
         switch testStep {
         case 0:
             if side == .left { testStep = 1; hint = "" }
-            else if side == .right { hint = "Считался правый глаз. Если моргал левым — включи «Поменять глаза местами» ниже." }
+            else if side == .right { hint = "Считался правый глаз. Если моргал левым — переключи «Поменять глаза местами» ниже." }
             else { hint = "Считались оба глаза. Попробуй подмигнуть только левым, второй держи открытым." }
         case 1:
             if side == .right { testStep = 2; hint = "" }
-            else if side == .left { hint = "Считался левый глаз. Если моргал правым — включи «Поменять глаза местами»." }
+            else if side == .left { hint = "Считался левый глаз. Если моргал правым — переключи «Поменять глаза местами»." }
             else { hint = "Считались оба глаза. Подмигни только правым." }
         case 2:
             if side == .both { testStep = 3; hint = "" }

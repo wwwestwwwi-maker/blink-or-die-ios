@@ -1,16 +1,5 @@
 import SwiftUI
 
-private struct Particle {
-    let id: UUID
-    let startX: Double // нормализованные координаты 0...1
-    let startY: Double
-    let vx: Double
-    let vy: Double
-    let birth: Date
-    let color: Color
-    let radius: Double
-}
-
 struct GameView: View {
     var track: GameTrack
     var difficulty: Difficulty
@@ -22,9 +11,9 @@ struct GameView: View {
     var onClose: () -> Void
 
     @StateObject private var engine = GameEngine()
-    @State private var particles: [Particle] = []
     @State private var showJudgment = false
     @State private var missFlash = false
+    @State private var showOpenEyes = false
     @State private var started = false
 
     var body: some View {
@@ -35,15 +24,12 @@ struct GameView: View {
                            startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea()
 
-            GeometryReader { geo in
-                Canvas { context, size in
-                    drawTrack(context: context, size: size)
-                }
-                .frame(width: geo.size.width, height: geo.size.height)
-            }
-            .ignoresSafeArea()
-            .offset(x: missFlash ? 6 : 0)
-            .animation(.easeInOut(duration: 0.05).repeatCount(5, autoreverses: true), value: missFlash)
+            // Воксельное 3D с пиксельным рендером (Scene3D.swift).
+            // Тряска при промахе — камерой внутри сцены.
+            Scene3DView(engine: engine, difficulty: difficulty,
+                        leftClosed: engine.leftClosedEffective,
+                        rightClosed: engine.rightClosedEffective)
+                .ignoresSafeArea()
 
             if missFlash {
                 Color.red.opacity(0.22)
@@ -57,6 +43,7 @@ struct GameView: View {
 
             hud
             eyeIndicators
+            holdOverlay
 
             judgmentOverlay
             phaseOverlay
@@ -75,8 +62,18 @@ struct GameView: View {
             engine.stop()
         }
         .onChange(of: engine.hitSeq) { _, _ in
-            spawnParticles(kind: engine.lastHitKind ?? .both)
             flashJudgment()
+        }
+        .onChange(of: engine.holdReleaseSeq) { _, _ in
+            // «Дзинь» прозвучал в движке — показываем «ОТКРЫВАЙ!».
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.55)) {
+                showOpenEyes = true
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                withAnimation(.easeOut(duration: 0.25)) {
+                    showOpenEyes = false
+                }
+            }
         }
         .onChange(of: engine.missSeq) { _, _ in
             flashJudgment()
@@ -254,26 +251,6 @@ struct GameView: View {
         }
     }
 
-    private func spawnParticles(kind: NoteKind) {
-        let startX: Double
-        switch kind {
-        case .left: startX = 0.30
-        case .right: startX = 0.70
-        case .both, .hold: startX = 0.50
-        }
-        let now = Date()
-        particles = particles.filter { now.timeIntervalSince($0.birth) < 0.7 }
-        for _ in 0..<16 {
-            let angle = Double.random(in: 0...(2 * Double.pi))
-            let speed = Double.random(in: 0.10...0.38)
-            particles.append(Particle(
-                id: UUID(), startX: startX, startY: 0.82,
-                vx: cos(angle) * speed, vy: sin(angle) * speed - 0.18,
-                birth: now, color: kind.color,
-                radius: Double.random(in: 2.5...5.5)))
-        }
-    }
-
     // MARK: - Оверлеи фаз
 
     @ViewBuilder
@@ -439,204 +416,45 @@ struct GameView: View {
         }
     }
 
-    // MARK: - Отрисовка трассы
+    // MARK: - Hold: прогресс, остаток времени и «ОТКРЫВАЙ!»
 
-    private func drawTrack(context: GraphicsContext, size: CGSize) {
-        let w = size.width
-        let h = size.height
-        let horizonY = h * 0.14
-        let hitY = h * 0.82
-        let now = engine.currentTime
-        let approach = difficulty.approachTime
-
-        func factor(_ p: Double) -> Double { pow(max(0, p), 1.7) }
-        func yFor(_ p: Double) -> CGFloat {
-            horizonY + (hitY - horizonY) * CGFloat(factor(p))
-        }
-        func laneX(left: Bool, p: Double) -> CGFloat {
-            let top: CGFloat = left ? w * 0.445 : w * 0.555
-            let bottom: CGFloat = left ? w * 0.30 : w * 0.70
-            return top + (bottom - top) * CGFloat(factor(p))
-        }
-
-        // Трасса
-        var trackPath = Path()
-        trackPath.move(to: CGPoint(x: w * 0.36, y: horizonY))
-        trackPath.addLine(to: CGPoint(x: w * 0.64, y: horizonY))
-        trackPath.addLine(to: CGPoint(x: w * 0.94, y: h * 0.98))
-        trackPath.addLine(to: CGPoint(x: w * 0.06, y: h * 0.98))
-        trackPath.closeSubpath()
-        context.fill(trackPath, with: .color(Color(red: 0.09, green: 0.05, blue: 0.20).opacity(0.85)))
-        context.stroke(trackPath, with: .color(Theme.accent.opacity(0.55)), lineWidth: 2)
-
-        // Подсветка дорожек при закрытых глазах
-        if engine.leftClosedEffective {
-            var lane = Path()
-            lane.move(to: CGPoint(x: w * 0.36, y: horizonY))
-            lane.addLine(to: CGPoint(x: w * 0.50, y: horizonY))
-            lane.addLine(to: CGPoint(x: w * 0.50, y: h * 0.98))
-            lane.addLine(to: CGPoint(x: w * 0.06, y: h * 0.98))
-            lane.closeSubpath()
-            context.fill(lane, with: .color(Theme.leftEye.opacity(0.16)))
-        }
-        if engine.rightClosedEffective {
-            var lane = Path()
-            lane.move(to: CGPoint(x: w * 0.50, y: horizonY))
-            lane.addLine(to: CGPoint(x: w * 0.64, y: horizonY))
-            lane.addLine(to: CGPoint(x: w * 0.94, y: h * 0.98))
-            lane.addLine(to: CGPoint(x: w * 0.50, y: h * 0.98))
-            lane.closeSubpath()
-            context.fill(lane, with: .color(Theme.rightEye.opacity(0.16)))
-        }
-
-        // Центральная линия
-        var center = Path()
-        center.move(to: CGPoint(x: w * 0.50, y: horizonY))
-        center.addLine(to: CGPoint(x: w * 0.50, y: h * 0.98))
-        context.stroke(center, with: .color(Color.white.opacity(0.18)), lineWidth: 1.5)
-
-        // Движущиеся поперечные линии (пульс трассы)
-        if engine.phase == .playing || engine.phase == .paused {
-            var beatTime = (now * 2).rounded(.down) / 2
-            while beatTime < now + approach {
-                let p = 1 - (beatTime - now) / approach
-                if p > 0 && p <= 1 {
-                    let y = yFor(p)
-                    let leftX = w * 0.36 + (w * 0.06 - w * 0.36) * CGFloat(factor(p))
-                    let rightX = w * 0.64 + (w * 0.94 - w * 0.64) * CGFloat(factor(p))
-                    var line = Path()
-                    line.move(to: CGPoint(x: leftX, y: y))
-                    line.addLine(to: CGPoint(x: rightX, y: y))
-                    context.stroke(line, with: .color(Theme.accent.opacity(0.16)), lineWidth: 1.5)
+    private var holdOverlay: some View {
+        VStack {
+            Spacer()
+            if engine.holdingNoteId != nil && engine.phase == .playing {
+                VStack(spacing: 8) {
+                    Text("ДЕРЖИ ЗАЖМУРИВШИСЬ")
+                        .font(.headline.bold())
+                        .foregroundColor(NoteKind.hold.color)
+                        .shadow(color: NoteKind.hold.color, radius: 10)
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.18))
+                            Capsule().fill(NoteKind.hold.color)
+                                .frame(width: geo.size.width * CGFloat(engine.holdProgress))
+                        }
+                    }
+                    .frame(width: 230, height: 10)
+                    Text(String(format: "ещё %.1f с — жди «дзинь»", engine.holdRemaining))
+                        .font(.caption.bold().monospacedDigit())
+                        .foregroundColor(.white.opacity(0.85))
                 }
-                beatTime += 0.5
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .background(RoundedRectangle(cornerRadius: 18)
+                    .fill(Color.black.opacity(0.45)))
+                .padding(.bottom, 108)
+            }
+            if showOpenEyes {
+                Text("ОТКРЫВАЙ! 🔔")
+                    .font(.system(size: 42, weight: .black, design: .rounded))
+                    .foregroundColor(NoteKind.hold.color)
+                    .shadow(color: NoteKind.hold.color, radius: 18)
+                    .scaleEffect(showOpenEyes ? 1 : 0.6)
+                    .transition(.scale.combined(with: .opacity))
+                    .padding(.bottom, 150)
             }
         }
-
-        // Линия попадания
-        var hitLine = Path()
-        hitLine.move(to: CGPoint(x: w * 0.10, y: hitY))
-        hitLine.addLine(to: CGPoint(x: w * 0.90, y: hitY))
-        context.stroke(hitLine, with: .color(Color.white.opacity(0.85)), lineWidth: 3)
-
-        // Рецепторы
-        drawReceptor(context: context, center: CGPoint(x: laneX(left: true, p: 1), y: hitY),
-                     color: Theme.leftEye, active: engine.leftClosedEffective)
-        drawReceptor(context: context, center: CGPoint(x: laneX(left: false, p: 1), y: hitY),
-                     color: Theme.rightEye, active: engine.rightClosedEffective)
-
-        // Ноты (сначала дальние)
-        let visible = engine.notes.filter { note in
-            let pEnd = 1 - ((note.time + note.holdDuration) - now) / approach
-            let pStart = 1 - (note.time - now) / approach
-            return pEnd > -0.05 && pStart < 1.25
-        }
-        for note in visible {
-            drawNote(context: context, note: note, now: now, approach: approach,
-                     size: size, yFor: yFor, laneX: laneX)
-        }
-
-        // Частицы
-        let nowDate = Date()
-        for particle in particles {
-            let age = nowDate.timeIntervalSince(particle.birth)
-            if age > 0.65 { continue }
-            let x = (particle.startX + particle.vx * age) * Double(w)
-            let y = (particle.startY + particle.vy * age + 0.55 * age * age) * Double(h)
-            let alpha = max(0, 1 - age / 0.65)
-            let r = particle.radius
-            let rect = CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2)
-            context.fill(Path(ellipseIn: rect), with: .color(particle.color.opacity(alpha)))
-        }
-    }
-
-    private func drawReceptor(context: GraphicsContext, center: CGPoint, color: Color, active: Bool) {
-        let radius: CGFloat = active ? 34 : 30
-        let rect = CGRect(x: center.x - radius, y: center.y - radius,
-                          width: radius * 2, height: radius * 2)
-        if active {
-            context.fill(Path(ellipseIn: rect), with: .color(color.opacity(0.45)))
-        }
-        context.stroke(Path(ellipseIn: rect), with: .color(color), lineWidth: 3.5)
-        let inner = CGRect(x: center.x - 5, y: center.y - 5, width: 10, height: 10)
-        context.fill(Path(ellipseIn: inner), with: .color(color))
-    }
-
-    private func drawNote(context: GraphicsContext, note: ChartNote, now: Double,
-                          approach: Double, size: CGSize,
-                          yFor: (Double) -> CGFloat,
-                          laneX: (Bool, Double) -> CGFloat) {
-        let w = size.width
-        let p = 1 - (note.time - now) / approach
-        let judgment = engine.judged[note.id]
-        if let judgment = judgment, judgment != .miss {
-            return // попавшая нота исчезает (частицы вместо неё)
-        }
-        let isMissed = judgment == .miss
-        let color = isMissed ? Color.gray : note.kind.color
-        let alpha: Double = isMissed ? 0.45 : 1
-
-        if note.kind == .hold {
-            let pEnd = 1 - ((note.time + note.holdDuration) - now) / approach
-            let holding = engine.holdingNoteId == note.id
-            let startP = holding ? 1.0 : p
-            let yStart = yFor(min(startP, 1.2))
-            let yEnd = yFor(max(pEnd, 0))
-            let widthAtStart = w * (0.10 + 0.30 * CGFloat(pow(max(0, min(startP, 1)), 1.7)))
-            let widthAtEnd = w * (0.10 + 0.30 * CGFloat(pow(max(0, min(pEnd, 1)), 1.7)))
-            var bar = Path()
-            bar.move(to: CGPoint(x: w * 0.5 - widthAtEnd / 2, y: yEnd))
-            bar.addLine(to: CGPoint(x: w * 0.5 + widthAtEnd / 2, y: yEnd))
-            bar.addLine(to: CGPoint(x: w * 0.5 + widthAtStart / 2, y: yStart))
-            bar.addLine(to: CGPoint(x: w * 0.5 - widthAtStart / 2, y: yStart))
-            bar.closeSubpath()
-            context.fill(bar, with: .color(color.opacity((holding ? 0.75 : 0.45) * alpha)))
-            context.stroke(bar, with: .color(color.opacity(alpha)), lineWidth: 2.5)
-            // Голова hold-ноты
-            if !holding && p <= 1.2 {
-                drawWideNote(context: context, centerX: w * 0.5, y: yFor(p),
-                             width: widthAtStart, color: color, alpha: alpha)
-            }
-            if holding {
-                // Кольцо удержания на линии попадания
-                let ringRect = CGRect(x: w * 0.5 - 40, y: yFor(1) - 40, width: 80, height: 80)
-                context.stroke(Path(ellipseIn: ringRect),
-                               with: .color(NoteKind.hold.color), lineWidth: 5)
-            }
-            return
-        }
-
-        if p < 0 || p > 1.25 { return }
-        let y = yFor(p)
-        let scale = 0.28 + 0.72 * pow(max(0, min(p, 1)), 1.4)
-        switch note.kind {
-        case .left, .right:
-            let x = laneX(note.kind == .left, p)
-            let radius = 30 * CGFloat(scale)
-            let rect = CGRect(x: x - radius, y: y - radius * 0.82,
-                              width: radius * 2, height: radius * 1.64)
-            context.fill(Path(ellipseIn: rect), with: .color(color.opacity(alpha)))
-            context.stroke(Path(ellipseIn: rect), with: .color(Color.white.opacity(0.85 * alpha)),
-                           lineWidth: 2.5)
-            let pupil = CGRect(x: x - radius * 0.32, y: y - radius * 0.32,
-                               width: radius * 0.64, height: radius * 0.64)
-            context.fill(Path(ellipseIn: pupil), with: .color(Color.black.opacity(0.75 * alpha)))
-        case .both:
-            let width = w * CGFloat(0.16 + 0.46 * pow(max(0, min(p, 1)), 1.7))
-            drawWideNote(context: context, centerX: w * 0.5, y: y,
-                         width: width, color: color, alpha: alpha)
-        case .hold:
-            break
-        }
-    }
-
-    private func drawWideNote(context: GraphicsContext, centerX: CGFloat, y: CGFloat,
-                              width: CGFloat, color: Color, alpha: Double) {
-        let height = max(12, width * 0.16)
-        let rect = CGRect(x: centerX - width / 2, y: y - height / 2,
-                          width: width, height: height)
-        let path = Path(roundedRect: rect, cornerRadius: height / 2)
-        context.fill(path, with: .color(color.opacity(alpha)))
-        context.stroke(path, with: .color(Color.white.opacity(0.85 * alpha)), lineWidth: 2.5)
+        .allowsHitTesting(false)
     }
 }

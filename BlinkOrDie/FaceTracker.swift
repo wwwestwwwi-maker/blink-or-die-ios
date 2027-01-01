@@ -12,6 +12,13 @@ struct BlinkEvent: Equatable {
 /// Blend shapes eyeBlinkLeft / eyeBlinkRight, порог с гистерезисом,
 /// классификация «левый / правый / оба» с учётом доминирования одного глаза
 /// (подмигивание одним глазом часто частично прикрывает второй).
+///
+/// ВАЖНО про стороны (проверено на телефоне Тимы в v1): ARKit отдаёт
+/// eyeBlinkLeft для глаза, который на фронтальной камере выглядит левым
+/// для смотрящего, то есть анатомически это ПРАВЫЙ глаз игрока. Поэтому
+/// по умолчанию маппинг инвертирован: анатомически левый глаз игрока =
+/// eyeBlinkRight. Тумблер swapEyes возвращает прямое соответствие,
+/// если на каком-то устройстве окажется наоборот.
 final class FaceTracker: NSObject, ObservableObject, ARSessionDelegate {
 
     static var isSupported: Bool { ARFaceTrackingConfiguration.isSupported }
@@ -34,6 +41,8 @@ final class FaceTracker: NSObject, ObservableObject, ARSessionDelegate {
     /// Вызывается на главном потоке при каждом распознанном моргании.
     var onBlink: ((BlinkEvent) -> Void)? = nil
 
+    private var lastEmittedSide: EyeSide? = nil
+    private var lastEmittedDate: Date = Date.distantPast
     private var pendingSide: EyeSide? = nil
     private var pendingDate: Date? = nil
     private var pendingWork: DispatchWorkItem? = nil
@@ -107,8 +116,9 @@ final class FaceTracker: NSObject, ObservableObject, ARSessionDelegate {
 
             let rawLeft = face.blendShapes[.eyeBlinkLeft]?.doubleValue ?? 0
             let rawRight = face.blendShapes[.eyeBlinkRight]?.doubleValue ?? 0
-            let l = swapEyes ? rawRight : rawLeft
-            let r = swapEyes ? rawLeft : rawRight
+            // v2: исправленная инверсия — левый глаз игрока это eyeBlinkRight.
+            let l = swapEyes ? rawLeft : rawRight
+            let r = swapEyes ? rawRight : rawLeft
             leftValue = l
             rightValue = r
             updateEye(isLeft: true, value: l)
@@ -162,10 +172,25 @@ final class FaceTracker: NSObject, ObservableObject, ARSessionDelegate {
         }
     }
 
+    /// Окно ожидания второго глаза. v1 ждала 140 мс — ощутимая задержка.
+    /// v2: полное окно 75 мс, а если через 35 мс второй глаз явно открыт
+    /// и закрывшийся доминирует — решаем сразу, не дожидаясь конца окна.
+    /// Дата события всегда = момент ПЕРВОГО закрытия, судейство откатывает
+    /// время на всю задержку классификации.
+    private static let classifyWindow: Double = 0.075
+    private static let earlyCheckDelay: Double = 0.035
+
     private func eyeDidClose(_ side: EyeSide) {
         let now = Date()
+        // Второй глаз закрылся сразу после уже выпущенного одиночного
+        // события — это хвост того же моргания обоими, а не новая нота
+        // (минимальный интервал нот в чарте 0.34 с, так что безопасно).
+        if pendingSide == nil, let last = lastEmittedSide, last != .both,
+           last != side, now.timeIntervalSince(lastEmittedDate) < 0.12 {
+            return
+        }
         if let pending = pendingSide, let pendingAt = pendingDate,
-           pending != side, now.timeIntervalSince(pendingAt) < 0.14 {
+           pending != side, now.timeIntervalSince(pendingAt) < FaceTracker.classifyWindow {
             // Второй глаз закрылся почти сразу — это либо «оба»,
             // либо подмигивание с частичным прикрытием второго глаза.
             pendingWork?.cancel()
@@ -175,24 +200,54 @@ final class FaceTracker: NSObject, ObservableObject, ARSessionDelegate {
             emit(side: resolved, date: pendingAt)
             return
         }
-        // Ждём 140 мс: вдруг второй глаз тоже закроется.
+        // Предыдущее событие так и не выпустилось (второй глаз закрылся
+        // уже после окна) — выпускаем его сейчас, не теряем.
+        if let pending = pendingSide, let pendingAt = pendingDate {
+            pendingWork?.cancel()
+            pendingSide = nil
+            pendingDate = nil
+            emit(side: pending, date: pendingAt)
+        }
+        // Ждём: вдруг второй глаз тоже закроется (это «оба»).
         pendingSide = side
         pendingDate = now
+        scheduleClassification(after: FaceTracker.earlyCheckDelay, isEarlyCheck: true)
+    }
+
+    private func scheduleClassification(after delay: Double, isEarlyCheck: Bool) {
         pendingWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self = self, let s = self.pendingSide, let d = self.pendingDate else { return }
+            guard let self = self, let side = self.pendingSide,
+                  let date = self.pendingDate else { return }
+            if self.leftClosed && self.rightClosed {
+                self.pendingSide = nil
+                self.pendingDate = nil
+                self.emit(side: self.resolveBoth(), date: date)
+                return
+            }
+            if isEarlyCheck {
+                // Раннее решение: один глаз закрыт сильно, второй явно
+                // открыт — это подмигивание, ждать дальше незачем.
+                let closedValue = side == .left ? self.leftValue : self.rightValue
+                let otherValue = side == .left ? self.rightValue : self.leftValue
+                let openThreshold = max(0.08, self.closeThreshold - 0.22)
+                if closedValue - otherValue > 0.35 && otherValue < openThreshold {
+                    self.pendingSide = nil
+                    self.pendingDate = nil
+                    self.emit(side: side, date: date)
+                    return
+                }
+                // Неочевидно — дожидаемся конца полного окна.
+                let remaining = FaceTracker.classifyWindow - FaceTracker.earlyCheckDelay
+                self.scheduleClassification(after: remaining, isEarlyCheck: false)
+                return
+            }
             self.pendingSide = nil
             self.pendingDate = nil
-            // Если к этому моменту закрыты оба, но второй закрылся поздно —
-            // всё равно классифицируем по доминированию.
-            if self.leftClosed && self.rightClosed {
-                self.emit(side: self.resolveBoth(), date: d)
-            } else {
-                self.emit(side: s, date: d)
-            }
+            self.emit(side: side, date: date)
         }
         pendingWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// Оба глаза закрыты: если один закрыт заметно сильнее — это подмигивание им.
@@ -204,6 +259,8 @@ final class FaceTracker: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     private func emit(side: EyeSide, date: Date) {
+        lastEmittedSide = side
+        lastEmittedDate = date
         let event = BlinkEvent(id: UUID(), side: side, date: date)
         lastEvent = event
         onBlink?(event)

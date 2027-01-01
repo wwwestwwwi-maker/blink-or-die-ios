@@ -34,6 +34,7 @@ final class GameEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published var judged: [Int: Judgment] = [:]
     @Published var holdingNoteId: Int? = nil
     @Published var holdProgress: Double = 0
+    @Published var holdReleaseSeq: Int = 0   // растёт в момент «дзинь» — можно открывать глаза
 
     @Published var currentTime: Double = 0
     @Published var duration: Double = 0
@@ -78,6 +79,7 @@ final class GameEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private var holdStartJudgment: Judgment = .good
     private var resultRecorded: Bool = false
     private var tapPendingWork: DispatchWorkItem? = nil
+    private let chime = ChimePlayer()
 
     var judgedCount: Int { perfectCount + greatCount + goodCount + missCount }
 
@@ -96,6 +98,13 @@ final class GameEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     var progress: Double {
         guard duration > 0 else { return 0 }
         return min(1, max(0, currentTime / duration))
+    }
+
+    /// Сколько секунд осталось держать текущую hold-ноту (для HUD).
+    var holdRemaining: Double {
+        guard let id = holdingNoteId,
+              let note = notes.first(where: { $0.id == id }) else { return 0 }
+        return max(0, note.time + note.holdDuration - currentTime)
     }
 
     var leftClosedEffective: Bool {
@@ -264,7 +273,8 @@ final class GameEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private func startTicking() {
         tickTimer?.invalidate()
         lastTick = Date()
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+        // v2: 120 Гц — меньше лаг судейства и HUD.
+        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
             self?.tick()
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -329,16 +339,23 @@ final class GameEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
         if let holdId = holdingNoteId, let note = notes.first(where: { $0.id == holdId }) {
             let end = note.time + note.holdDuration
             holdProgress = min(1, max(0, (currentTime - note.time) / max(0.01, note.holdDuration)))
-            if currentTime >= end - 0.12 {
+            if currentTime >= end - 0.02 {
+                // «Дзинь» ровно в момент конца hold — теперь можно открывать.
                 completeHold(note: note)
                 if phase != .playing { return }
-            } else if !bothClosedEffective && currentTime > note.time + 0.30 {
-                holdOpenAccumulated += dt
-                if holdOpenAccumulated > 0.28 {
-                    holdingNoteId = nil
-                    holdProgress = 0
-                    applyMiss(note: note)
-                    if phase != .playing { return }
+            } else if currentTime > note.time + 0.30 {
+                if bothClosedEffective {
+                    // Кратковременные открытия прощаются и «заживают».
+                    holdOpenAccumulated = max(0, holdOpenAccumulated - dt * 2)
+                } else {
+                    holdOpenAccumulated += dt
+                    if holdOpenAccumulated > 0.40 {
+                        holdingNoteId = nil
+                        holdProgress = 0
+                        chime.playFail()
+                        applyMiss(note: note)
+                        if phase != .playing { return }
+                    }
                 }
             }
         }
@@ -367,9 +384,12 @@ final class GameEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     func handleBlink(_ event: BlinkEvent) {
         guard phase == .playing, let player = player else { return }
         if holdingNoteId != nil { return }
-        // Событие могло прийти с задержкой классификации — откатываем время.
+        // Событие приходит с задержкой классификации — откатываем время
+        // к моменту первого закрытия глаза (event.date), плюс компенсация
+        // пайплайна камеры/ARKit из настроек (дефолт +70 мс).
         let delay = Date().timeIntervalSince(event.date)
-        let songTime = player.currentTime - max(0, delay)
+        let compensation = tapMode ? 0 : (settings?.latencyOffsetMs ?? 70) / 1000.0
+        let songTime = player.currentTime - max(0, delay) - compensation
         judge(side: event.side, songTime: songTime)
     }
 
@@ -449,6 +469,11 @@ final class GameEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private func completeHold(note: ChartNote) {
         holdingNoteId = nil
         holdProgress = 0
+        holdReleaseSeq += 1
+        chime.playRelease()
+        if settings?.haptics ?? true {
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        }
         // Бонус за удержание поверх оценки старта.
         score += Int(note.holdDuration * 100)
         applyHit(note: note, judgment: holdStartJudgment)
@@ -560,5 +585,79 @@ final class GameEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
             self.currentTime = self.duration
             self.finish()
         }
+    }
+}
+
+
+// MARK: - Синтезированный «дзинь» конца hold-ноты
+
+/// Звук генерируется программно (WAV в памяти), внешних файлов нет.
+/// Release: звонкие 1568 Гц + гармоники с экспоненциальным спадом.
+/// Fail: короткий низкий тон, если hold отпустили раньше времени.
+final class ChimePlayer {
+    private var player: AVAudioPlayer? = nil
+    private lazy var releaseData: Data = ChimePlayer.makeWav(
+        duration: 0.75,
+        partials: [(1568, 0.55), (2093, 0.28), (3136, 0.20), (4186, 0.08)],
+        decay: 5.5)
+    private lazy var failData: Data = ChimePlayer.makeWav(
+        duration: 0.22,
+        partials: [(220, 0.45), (233, 0.30)],
+        decay: 14)
+
+    func playRelease() { play(releaseData) }
+    func playFail() { play(failData) }
+
+    private func play(_ data: Data) {
+        player?.stop()
+        player = try? AVAudioPlayer(data: data)
+        player?.volume = 0.85
+        player?.prepareToPlay()
+        player?.play()
+    }
+
+    private static func makeWav(duration: Double,
+                                partials: [(Double, Double)],
+                                decay: Double) -> Data {
+        let sampleRate = 44100
+        let frameCount = Int(Double(sampleRate) * duration)
+        var samples = Data(capacity: frameCount * 2)
+        for i in 0..<frameCount {
+            let t = Double(i) / Double(sampleRate)
+            let envelope = exp(-t * decay) * min(1, t / 0.004)
+            var value = 0.0
+            for (freq, amp) in partials {
+                value += amp * sin(2 * Double.pi * freq * t)
+            }
+            let clamped = max(-1.0, min(1.0, value * envelope))
+            var intSample = Int16(clamped * 32767)
+            withUnsafeBytes(of: &intSample) { samples.append(contentsOf: $0) }
+        }
+        var wav = Data()
+        func appendString(_ string: String) { wav.append(Data(string.utf8)) }
+        func appendUInt32(_ value: UInt32) {
+            var v = value.littleEndian
+            withUnsafeBytes(of: &v) { wav.append(contentsOf: $0) }
+        }
+        func appendUInt16(_ value: UInt16) {
+            var v = value.littleEndian
+            withUnsafeBytes(of: &v) { wav.append(contentsOf: $0) }
+        }
+        let dataSize = UInt32(samples.count)
+        appendString("RIFF")
+        appendUInt32(36 + dataSize)
+        appendString("WAVE")
+        appendString("fmt ")
+        appendUInt32(16)
+        appendUInt16(1)                    // PCM
+        appendUInt16(1)                    // mono
+        appendUInt32(UInt32(sampleRate))
+        appendUInt32(UInt32(sampleRate * 2)) // byte rate
+        appendUInt16(2)                    // block align
+        appendUInt16(16)                   // bits per sample
+        appendString("data")
+        appendUInt32(dataSize)
+        wav.append(samples)
+        return wav
     }
 }
